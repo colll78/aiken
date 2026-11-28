@@ -6,7 +6,14 @@ use super::{
 use crate::{
     PlutusData,
     ast::{Constant, Data, FakeNamedDeBruijn, NamedDeBruijn, Program},
-    machine::{cost_model::ExBudget, eval_result::EvalResult},
+    machine::{
+        CheckedProgram, Machine,
+        cost_model::{
+            CostModel as MachineCostModel, ExBudget, initialize_cost_model,
+            initialize_cost_model_with_protocol,
+        },
+        eval_result::EvalResult,
+    },
     protocol::{self, VAN_ROSSEM_PROTOCOL_VERSION},
     tx::{
         phase_one::redeemer_tag_to_string,
@@ -15,7 +22,7 @@ use crate::{
 };
 use pallas_codec::{flat, minicbor};
 use pallas_primitives::conway::{CostModel, CostModels, ExUnits, Language, MintedTx, Redeemer};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub fn eval_redeemer(
     tx: &MintedTx,
@@ -86,6 +93,7 @@ struct ScriptCacheLimits {
 #[derive(Debug)]
 struct CachedProgram {
     program: Program<NamedDeBruijn>,
+    checked: Option<(Language, u16)>,
     last_used: u64,
 }
 
@@ -159,12 +167,45 @@ impl ScriptCache {
                 script.to_vec(),
                 CachedProgram {
                     program: program.clone(),
+                    checked: None,
                     last_used: self.clock,
                 },
             );
         }
 
         Ok(program)
+    }
+
+    /// Returns a [`CheckedProgram`] for `(language, protocol_major_version)`,
+    /// reusing the cached whole-program validation verdict when the script was
+    /// already checked for the same `(language, protocol_major_version)`.
+    pub(crate) fn check_program(
+        &mut self,
+        language: &Language,
+        protocol_major_version: u16,
+        script: &[u8],
+        program: Program<NamedDeBruijn>,
+    ) -> Result<CheckedProgram, crate::machine::Error> {
+        if let Some(cached) = self.programs.get(script)
+            && cached
+                .checked
+                .as_ref()
+                .is_some_and(|(lang, pv)| lang == language && *pv == protocol_major_version)
+        {
+            return Ok(CheckedProgram::from_checked(
+                program,
+                language.clone(),
+                protocol_major_version,
+            ));
+        }
+
+        let checked = CheckedProgram::new(program, language.clone(), protocol_major_version)?;
+
+        if let Some(cached) = self.programs.get_mut(script) {
+            cached.checked = Some((language.clone(), protocol_major_version));
+        }
+
+        Ok(checked)
     }
 
     /// Evicts the least recently used scripts until one of `len` bytes fits, or
@@ -209,6 +250,7 @@ impl ScriptCache {
 /// holds in memory. The scripts live as long as the [`ScriptCache`] they are in.
 pub(crate) struct TxEvalCache<'a> {
     tx_infos: [Option<(TxInfo, Data)>; 3],
+    cost_models: [Option<Arc<MachineCostModel>>; 3],
     spend_inputs: Option<Vec<TxInInfo>>,
     scripts: &'a mut ScriptCache,
 }
@@ -217,9 +259,37 @@ impl<'a> TxEvalCache<'a> {
     pub(crate) fn new(scripts: &'a mut ScriptCache) -> Self {
         TxEvalCache {
             tx_infos: [None, None, None],
+            cost_models: [None, None, None],
             spend_inputs: None,
             scripts,
         }
+    }
+
+    fn language_slot(lang: &Language) -> usize {
+        match lang {
+            Language::PlutusV1 => 0,
+            Language::PlutusV2 => 1,
+            Language::PlutusV3 => 2,
+        }
+    }
+
+    fn cost_model(
+        &mut self,
+        lang: &Language,
+        protocol_major_version: Option<u16>,
+        cost_mdl_opt: Option<&CostModel>,
+    ) -> Arc<MachineCostModel> {
+        let slot = Self::language_slot(lang);
+        if self.cost_models[slot].is_none() {
+            let model = match (cost_mdl_opt, protocol_major_version) {
+                (Some(costs), Some(pv)) => initialize_cost_model_with_protocol(lang, pv, costs),
+                (Some(costs), None) => initialize_cost_model(lang, costs),
+                (None, Some(pv)) => MachineCostModel::default_for_language_and_protocol(lang, pv),
+                (None, None) => MachineCostModel::default(),
+            };
+            self.cost_models[slot] = Some(Arc::new(model));
+        }
+        Arc::clone(self.cost_models[slot].as_ref().unwrap())
     }
 
     fn tx_info(
@@ -229,11 +299,7 @@ impl<'a> TxEvalCache<'a> {
         utxos: &[ResolvedInput],
         slot_config: &SlotConfig,
     ) -> Result<&(TxInfo, Data), Error> {
-        let slot = match lang {
-            Language::PlutusV1 => 0,
-            Language::PlutusV2 => 1,
-            Language::PlutusV3 => 2,
-        };
+        let slot = Self::language_slot(lang);
 
         if self.tx_infos[slot].is_none() {
             let tx_info = match lang {
@@ -310,45 +376,50 @@ pub(crate) fn eval_redeemer_cached(
 ) -> Result<(Redeemer, EvalResult), Error> {
     #[allow(clippy::too_many_arguments)]
     fn do_eval_redeemer(
-        cost_mdl_opt: Option<&CostModel>,
-        initial_budget: &ExBudget,
+        cost_model: Arc<MachineCostModel>,
+        budget: ExBudget,
         lang: &Language,
-        protocol_major_version: Option<u16>,
+        protocol_version: u16,
         datum: Option<PlutusData>,
         redeemer: &Redeemer,
         (tx_info, tx_info_data): &(TxInfo, Data),
-        program: Program<NamedDeBruijn>,
+        checked_program: Result<CheckedProgram, crate::machine::Error>,
     ) -> Result<(Redeemer, EvalResult), Error> {
-        let script_context = tx_info
-            .script_context_data(tx_info_data, redeemer, datum.as_ref())
-            .expect("couldn't create script context from transaction?");
+        let eval_result = match checked_program {
+            Ok(checked) => {
+                let script_context = tx_info
+                    .script_context_data(tx_info_data, redeemer, datum.as_ref())
+                    .expect("couldn't create script context from transaction?");
 
-        let program = match tx_info {
-            TxInfo::V1(..) | TxInfo::V2(..) => if let Some(datum) = datum {
-                program.apply_data(datum)
-            } else {
-                program
-            }
-            .apply_data(redeemer.data.clone())
-            .apply_data(script_context),
+                let checked = match tx_info {
+                    TxInfo::V1(..) | TxInfo::V2(..) => if let Some(datum) = datum {
+                        checked.apply_data(datum)
+                    } else {
+                        checked
+                    }
+                    .apply_data(redeemer.data.clone())
+                    .apply_data(script_context),
 
-            TxInfo::V3(..) => program.apply_data(script_context),
-        };
-        let eval_result = if let Some(costs) = cost_mdl_opt {
-            if let Some(protocol_major_version) = protocol_major_version {
-                program.eval_as_with_protocol(
-                    lang,
-                    protocol_major_version,
-                    costs,
-                    Some(initial_budget),
+                    TxInfo::V3(..) => checked.apply_data(script_context),
+                };
+
+                let mut machine = Machine::new_with_shared_costs(
+                    lang.clone(),
+                    protocol_version,
+                    cost_model,
+                    budget,
+                    200,
+                );
+                let value = machine.evaluate_checked_program(checked);
+                EvalResult::returning(
+                    value,
+                    machine.ex_budget,
+                    budget,
+                    machine.traces,
+                    machine.spend_counter.map(|i| i.into()),
                 )
-            } else {
-                program.eval_as(lang, costs, Some(initial_budget))
             }
-        } else if let Some(protocol_major_version) = protocol_major_version {
-            program.eval_version_with_protocol(ExBudget::default(), lang, protocol_major_version)
-        } else {
-            program.eval_version(ExBudget::default(), lang)
+            Err(err) => EvalResult::returning(Err(err), budget, budget, vec![], None),
         };
 
         let cost = eval_result.cost();
@@ -414,7 +485,6 @@ pub(crate) fn eval_redeemer_cached(
     // as when nothing is cached.
     cache.tx_info(&lang, tx, utxos, slot_config)?;
     let program = cache.scripts.program(&lang, &script)?;
-    let tx_info = cache.tx_info(&lang, tx, utxos, slot_config)?;
 
     let protocol_version = protocol_major_version.unwrap_or(VAN_ROSSEM_PROTOCOL_VERSION);
 
@@ -426,15 +496,26 @@ pub(crate) fn eval_redeemer_cached(
         });
     }
 
+    let checked_program = cache
+        .scripts
+        .check_program(&lang, protocol_version, &script, program);
+    let cost_model = cache.cost_model(&lang, protocol_major_version, cost_mdl);
+    let budget = if cost_mdl.is_some() {
+        *initial_budget
+    } else {
+        ExBudget::default()
+    };
+    let tx_info = cache.tx_info(&lang, tx, utxos, slot_config)?;
+
     do_eval_redeemer(
-        cost_mdl,
-        initial_budget,
+        cost_model,
+        budget,
         &lang,
-        protocol_major_version,
+        protocol_version,
         datum,
         redeemer,
         tx_info,
-        program,
+        checked_program,
     )
     .map_err(|err| Error::RedeemerError {
         tag: redeemer_tag_to_string(&redeemer.tag),
@@ -488,5 +569,40 @@ mod tests {
                 Err(Error::Machine(..))
             ));
         }
+    }
+
+    #[test]
+    fn script_cache_revalidates_when_protocol_version_changes() {
+        let program: Program<crate::ast::DeBruijn> =
+            parser::program("(program 1.1.0 (delay (builtin dropList)))")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let script = program.to_cbor().unwrap();
+        let mut cache = ScriptCache::default();
+
+        // PV11 accepts dropList and caches the checked verdict for (PlutusV3, 11).
+        let decoded_pv11 = cache.program(&Language::PlutusV3, &script).unwrap();
+        let checked_pv11 = cache
+            .check_program(&Language::PlutusV3, 11, &script, decoded_pv11)
+            .unwrap();
+        assert_eq!(checked_pv11.protocol_major_version(), 11);
+
+        // Re-checking at PV11 reuses the cached verdict.
+        let decoded_again = cache.program(&Language::PlutusV3, &script).unwrap();
+        assert!(
+            cache
+                .check_program(&Language::PlutusV3, 11, &script, decoded_again)
+                .is_ok()
+        );
+
+        // Checking the same cached script at PV10 still re-validates and rejects dropList.
+        let decoded_pv10 = cache.program(&Language::PlutusV3, &script).unwrap();
+        assert!(matches!(
+            cache.check_program(&Language::PlutusV3, 10, &script, decoded_pv10),
+            Err(crate::machine::Error::BuiltinNotAvailable(
+                crate::builtins::DefaultFunction::DropList
+            ))
+        ));
     }
 }

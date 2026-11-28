@@ -3,8 +3,7 @@ use crate::builtins::DefaultFunction;
 use num_bigint::BigInt;
 use num_traits::Signed;
 use pallas_primitives::conway::Language;
-use std::collections::HashMap;
-use strum::{Display, EnumIter};
+use strum::{Display, EnumCount, EnumIter};
 
 /// What a cost-model parameter the ledger does not supply costs: Plutus pads
 /// the parameters with `maxBound` (`tagWithParamNames`), which no budget can
@@ -70,7 +69,7 @@ impl std::ops::Sub for ExBudget {
     }
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct CostModel {
     pub machine_costs: MachineCosts,
     pub builtin_costs: BuiltinCosts,
@@ -130,7 +129,7 @@ impl CostModel {
 
 /// There's no entry for Error since we'll be exiting anyway; also, what would
 /// happen if calling 'Error' caused the budget to be exceeded?
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MachineCosts {
     startup: ExBudget,
     var: ExBudget,
@@ -215,7 +214,7 @@ impl Default for MachineCosts {
 }
 
 #[allow(non_camel_case_types)]
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Hash)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Hash, EnumCount)]
 pub enum ParamName {
     AddInteger_cpu_arguments_intercept,
     AddInteger_cpu_arguments_slope,
@@ -1607,7 +1606,7 @@ impl ParamName {
     ];
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BuiltinCosts {
     pub add_integer: CostingFun<TwoArguments>,
     pub subtract_integer: CostingFun<TwoArguments>,
@@ -2963,15 +2962,12 @@ fn initialize_cost_model_with_semantics(
 
     // Parameters past the end of `costs` are missing, and cost
     // `UNAVAILABLE_BUILTIN_COST_PLACEHOLDER`.
-    let cost_map: HashMap<ParamName, i64> =
-        names.iter().copied().zip(costs.iter().copied()).collect();
+    let mut cost_table = [UNAVAILABLE_BUILTIN_COST_PLACEHOLDER; ParamName::COUNT];
+    for (&param, &cost) in names.iter().zip(costs.iter()) {
+        cost_table[param as usize] = cost;
+    }
 
-    let get = |param: ParamName| {
-        cost_map
-            .get(&param)
-            .copied()
-            .unwrap_or(UNAVAILABLE_BUILTIN_COST_PLACEHOLDER)
-    };
+    let get = |param: ParamName| cost_table[param as usize];
 
     CostModel {
         machine_costs: MachineCosts {
@@ -3959,13 +3955,13 @@ fn initialize_cost_model_with_semantics(
     }
 }
 
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CostingFun<T> {
     pub mem: T,
     pub cpu: T,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OneArgument {
     ConstantCost(i64),
     LinearCost(LinearSize),
@@ -4100,7 +4096,7 @@ impl TwoArguments {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ThreeArguments {
     ConstantCost(i64),
     AddedSizes(AddedSizes),
@@ -4159,7 +4155,7 @@ impl ThreeArguments {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FourArguments {
     ConstantCost(i64),
     LinearInU(LinearSize),
@@ -4180,7 +4176,7 @@ impl FourArguments {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SixArguments {
     ConstantCost(i64),
 }
@@ -4958,5 +4954,37 @@ mod tests {
         assert_eq!(costs.equals_string.mem.cost(1, 1), equals_d.mem);
         assert_eq!(costs.encode_utf8.cpu.cost(1), encode_e.cpu);
         assert_eq!(costs.encode_utf8.mem.cost(1), encode_e.mem);
+    }
+
+    #[test]
+    fn cost_model_clone_equals_original() {
+        for language in [Language::PlutusV1, Language::PlutusV2, Language::PlutusV3] {
+            let model = CostModel::default_for_language_and_protocol(&language, 11);
+            assert_eq!(model, model.clone());
+        }
+    }
+
+    #[test]
+    fn initialize_cost_model_table_matches_param_order_and_pads_missing() {
+        let mut params = vec![0_i64; ParamName::V3.len()];
+        for (index, value) in params.iter_mut().enumerate() {
+            *value = (index as i64) + 1;
+        }
+
+        let full = initialize_cost_model_with_protocol(&Language::PlutusV3, 11, &params);
+        let startup_cpu_idx = ParamName::V3
+            .iter()
+            .position(|param| *param == ParamName::CekStartupCost_exBudgetCPU)
+            .unwrap();
+        assert_eq!(
+            full.machine_costs.get(StepKind::StartUp).cpu,
+            (startup_cpu_idx as i64) + 1
+        );
+
+        let empty = initialize_cost_model_with_protocol(&Language::PlutusV3, 11, &[]);
+        assert_eq!(
+            empty.machine_costs.get(StepKind::StartUp).cpu,
+            UNAVAILABLE_BUILTIN_COST_PLACEHOLDER
+        );
     }
 }
