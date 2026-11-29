@@ -1,4 +1,4 @@
-use std::{fmt::Display, ptr::NonNull, rc::Rc};
+use std::{fmt::Display, ptr::NonNull, rc::Rc, sync::Arc};
 
 use crate::{
     ast::{Constant, NamedDeBruijn, Program, Term, Type},
@@ -134,8 +134,89 @@ impl Trace {
     }
 }
 
+/// A UPLC program that has already passed whole-program ledger checks
+/// (language availability, closedness, builtin availability, `constr` field
+/// count, and constant type tag depth) for a specific `(Language,
+/// protocol_major_version)`.
+///
+/// Applying `Data` arguments via [`CheckedProgram::apply_data`] preserves
+/// every checked invariant (`Constant::Data` has a single type tag, no
+/// builtins, no `constr`, and no free variables), so a cached program can be
+/// checked once and evaluated repeatedly with [`Machine::run_checked_program`]
+/// or [`Machine::evaluate_checked_program`] without re-walking its AST on
+/// every run.
+#[derive(Debug, Clone)]
+pub struct CheckedProgram {
+    program: Program<NamedDeBruijn>,
+    language: Language,
+    protocol_major_version: u16,
+}
+
+impl CheckedProgram {
+    /// Runs the ledger's whole-program checks for `(language,
+    /// protocol_major_version)` once and returns a reusable `CheckedProgram`.
+    pub fn new(
+        program: Program<NamedDeBruijn>,
+        language: Language,
+        protocol_major_version: u16,
+    ) -> Result<Self, Error> {
+        if protocol_major_version < protocol::language_introduced_in(&language) {
+            return Err(Error::LanguageNotAvailable(language));
+        }
+
+        check_term_for_protocol(&language, protocol_major_version, &program.term)?;
+
+        Ok(Self {
+            program,
+            language,
+            protocol_major_version,
+        })
+    }
+
+    pub(crate) fn from_checked(
+        program: Program<NamedDeBruijn>,
+        language: Language,
+        protocol_major_version: u16,
+    ) -> Self {
+        Self {
+            program,
+            language,
+            protocol_major_version,
+        }
+    }
+
+    pub fn version(&self) -> (usize, usize, usize) {
+        self.program.version
+    }
+
+    pub fn language(&self) -> &Language {
+        &self.language
+    }
+
+    pub fn protocol_major_version(&self) -> u16 {
+        self.protocol_major_version
+    }
+
+    pub fn program(&self) -> &Program<NamedDeBruijn> {
+        &self.program
+    }
+
+    pub fn into_program(self) -> Program<NamedDeBruijn> {
+        self.program
+    }
+
+    /// Applies one `Data` argument while preserving all checked invariants.
+    pub fn apply_data(&self, data: impl Into<Data>) -> Self {
+        Self {
+            program: self.program.apply_data(data),
+            language: self.language.clone(),
+            protocol_major_version: self.protocol_major_version,
+        }
+    }
+}
+
 pub struct Machine {
-    costs: CostModel,
+    costs: Arc<CostModel>,
     pub ex_budget: ExBudget,
     slippage: u32,
     unbudgeted_steps: [u32; 10],
@@ -171,7 +252,7 @@ impl Machine {
         Self::build(
             version,
             VAN_ROSSEM_PROTOCOL_VERSION,
-            costs,
+            Arc::new(costs),
             initial_budget,
             slippage,
             None,
@@ -182,6 +263,25 @@ impl Machine {
         version: Language,
         protocol_major_version: u16,
         costs: CostModel,
+        initial_budget: ExBudget,
+        slippage: u32,
+    ) -> Machine {
+        Self::build(
+            version,
+            protocol_major_version,
+            Arc::new(costs),
+            initial_budget,
+            slippage,
+            None,
+        )
+    }
+
+    /// Creates a machine sharing a pre-initialized [`CostModel`] across
+    /// evaluations without rebuilding or copying the cost model per run.
+    pub fn new_with_shared_costs(
+        version: Language,
+        protocol_major_version: u16,
+        costs: Arc<CostModel>,
         initial_budget: ExBudget,
         slippage: u32,
     ) -> Machine {
@@ -204,7 +304,7 @@ impl Machine {
         Self::build(
             version,
             VAN_ROSSEM_PROTOCOL_VERSION,
-            costs,
+            Arc::new(costs),
             initial_budget,
             slippage,
             Some([0; (TERM_COUNT + BUILTIN_COUNT) * 2]),
@@ -221,7 +321,7 @@ impl Machine {
         Self::build(
             version,
             protocol_major_version,
-            costs,
+            Arc::new(costs),
             initial_budget,
             slippage,
             Some([0; (TERM_COUNT + BUILTIN_COUNT) * 2]),
@@ -231,7 +331,7 @@ impl Machine {
     fn build(
         language: Language,
         protocol_major_version: u16,
-        costs: CostModel,
+        costs: Arc<CostModel>,
         initial_budget: ExBudget,
         slippage: u32,
         spend_counter: Option<SpendCounter>,
@@ -279,6 +379,36 @@ impl Machine {
             .map(|value| discharge::value_as_term(&value))
     }
 
+    /// Evaluates a [`CheckedProgram`] without re-running whole-program AST
+    /// checks when the machine's `(language, protocol_major_version)` matches
+    /// the checked program's. If they differ, falls back to full validation.
+    pub fn run_checked_program(
+        &mut self,
+        checked: CheckedProgram,
+    ) -> Result<Term<NamedDeBruijn>, Error> {
+        self.evaluate_checked_program(checked)
+            .map(|value| discharge::value_as_term(&value))
+    }
+
+    /// Evaluates a [`CheckedProgram`] to its return [`Value`] without
+    /// discharging it into a term, skipping whole-program AST checks when the
+    /// machine's `(language, protocol_major_version)` matches.
+    pub fn evaluate_checked_program(&mut self, checked: CheckedProgram) -> Result<Value, Error> {
+        if checked.language != self.language
+            || checked.protocol_major_version != self.protocol_major_version
+        {
+            return self.evaluate_program(checked.program);
+        }
+
+        if self.protocol_major_version >= DIJKSTRA_PROTOCOL_VERSION
+            && checked.program.version >= (1, 2, 0)
+        {
+            self.caser = Caser::Builtins;
+        }
+
+        self.evaluate_checked_term(checked.program.term)
+    }
+
     /// Evaluates a term, as [`Machine::run_program`] evaluates the term of a
     /// program of UPLC version 1.1.0.
     pub fn run(&mut self, term: Term<NamedDeBruijn>) -> Result<Term<NamedDeBruijn>, Error> {
@@ -307,6 +437,10 @@ impl Machine {
 
         self.check_term(&term)?;
 
+        self.evaluate_checked_term(term)
+    }
+
+    fn evaluate_checked_term(&mut self, term: Term<NamedDeBruijn>) -> Result<Value, Error> {
         let startup_budget = self.costs.machine_costs.get(StepKind::StartUp);
 
         self.spend_budget(startup_budget)?;
@@ -352,62 +486,7 @@ impl Machine {
     /// These are whole-program rules: occurrences in latent code (under
     /// lambdas, delays or untaken branches) count too.
     fn check_term(&self, term: &Term<NamedDeBruijn>) -> Result<(), Error> {
-        let check_availability = self.protocol_major_version < VAN_ROSSEM_PROTOCOL_VERSION;
-        let scope_case_constr = self.protocol_major_version >= DIJKSTRA_PROTOCOL_VERSION;
-
-        // Each term is paired with the number of lambdas enclosing it, or with
-        // `None` when its variables are not scope-checked.
-        let mut stack = vec![(term, Some(0_u64))];
-
-        while let Some((term, depth)) = stack.pop() {
-            match term {
-                Term::Var(name) => {
-                    let index = name.index.word();
-
-                    if depth.is_some_and(|depth| index == 0 || index > depth) {
-                        return Err(Error::OpenTermEvaluated(term.clone()));
-                    }
-                }
-                Term::Lambda { body, .. } => {
-                    stack.push((body.as_ref(), depth.map(|depth| depth + 1)))
-                }
-                Term::Delay(body) | Term::Force(body) => stack.push((body.as_ref(), depth)),
-                Term::Apply { function, argument } => {
-                    stack.push((function.as_ref(), depth));
-                    stack.push((argument.as_ref(), depth));
-                }
-                Term::Constr { fields, .. } => {
-                    if fields.len() > MAX_CONSTR_FIELDS {
-                        return Err(Error::ConstrTooManyFields(fields.len()));
-                    }
-
-                    let depth = depth.filter(|_| scope_case_constr);
-
-                    stack.extend(fields.iter().map(|field| (field, depth)));
-                }
-                Term::Case { constr, branches } => {
-                    let depth = depth.filter(|_| scope_case_constr);
-
-                    stack.push((constr.as_ref(), depth));
-                    stack.extend(branches.iter().map(|branch| (branch, depth)));
-                }
-                Term::Constant(constant) => {
-                    if !constant_type_fits(constant) {
-                        return Err(Error::ConstantTypeTooLarge(Type::from(constant.as_ref())));
-                    }
-                }
-                Term::Builtin(fun) => {
-                    if check_availability
-                        && !fun.is_available_in(&self.language, self.protocol_major_version)
-                    {
-                        return Err(Error::BuiltinNotAvailable(*fun));
-                    }
-                }
-                Term::Error => {}
-            }
-        }
-
-        Ok(())
+        check_term_for_protocol(&self.language, self.protocol_major_version, term)
     }
 
     #[inline(always)]
@@ -781,6 +860,65 @@ impl Machine {
     }
 }
 
+fn check_term_for_protocol(
+    language: &Language,
+    protocol_major_version: u16,
+    term: &Term<NamedDeBruijn>,
+) -> Result<(), Error> {
+    let check_availability = protocol_major_version < VAN_ROSSEM_PROTOCOL_VERSION;
+    let scope_case_constr = protocol_major_version >= DIJKSTRA_PROTOCOL_VERSION;
+
+    // Each term is paired with the number of lambdas enclosing it, or with
+    // `None` when its variables are not scope-checked.
+    let mut stack = vec![(term, Some(0_u64))];
+
+    while let Some((term, depth)) = stack.pop() {
+        match term {
+            Term::Var(name) => {
+                let index = name.index.word();
+
+                if depth.is_some_and(|depth| index == 0 || index > depth) {
+                    return Err(Error::OpenTermEvaluated(term.clone()));
+                }
+            }
+            Term::Lambda { body, .. } => stack.push((body.as_ref(), depth.map(|depth| depth + 1))),
+            Term::Delay(body) | Term::Force(body) => stack.push((body.as_ref(), depth)),
+            Term::Apply { function, argument } => {
+                stack.push((function.as_ref(), depth));
+                stack.push((argument.as_ref(), depth));
+            }
+            Term::Constr { fields, .. } => {
+                if fields.len() > MAX_CONSTR_FIELDS {
+                    return Err(Error::ConstrTooManyFields(fields.len()));
+                }
+
+                let depth = depth.filter(|_| scope_case_constr);
+
+                stack.extend(fields.iter().map(|field| (field, depth)));
+            }
+            Term::Case { constr, branches } => {
+                let depth = depth.filter(|_| scope_case_constr);
+
+                stack.push((constr.as_ref(), depth));
+                stack.extend(branches.iter().map(|branch| (branch, depth)));
+            }
+            Term::Constant(constant) => {
+                if !constant_type_fits(constant) {
+                    return Err(Error::ConstantTypeTooLarge(Type::from(constant.as_ref())));
+                }
+            }
+            Term::Builtin(fun) => {
+                if check_availability && !fun.is_available_in(language, protocol_major_version) {
+                    return Err(Error::BuiltinNotAvailable(*fun));
+                }
+            }
+            Term::Error => {}
+        }
+    }
+
+    Ok(())
+}
+
 /// Whether a constant's type is within the ledger's limit on the size of the
 /// type tags that encode it (Plutus' `maxHeaderSize`, measured by
 /// `defaultUniSize`): one per type and one per type application, so `list a`
@@ -829,10 +967,12 @@ impl From<&Constant> for Type {
 
 #[cfg(test)]
 mod tests {
+    use std::{rc::Rc, sync::Arc};
+
     use num_bigint::BigInt;
 
     use super::{
-        Error, Machine,
+        CheckedProgram, Error, Machine, Trace,
         cost_model::{CostModel, ExBudget},
         runtime::Compressable,
     };
@@ -2502,5 +2642,141 @@ mod tests {
         assert_eq!(result.error(), None);
         assert_eq!(result.constant(), None);
         assert!(format!("{result:?}").len() < 1 << 20);
+    }
+
+    #[test]
+    fn checked_program_matches_unchecked_evaluation_with_applied_data() {
+        let program = Program {
+            version: (1, 1, 0),
+            term: lambda(lambda(Term::unit())),
+        };
+        let checked = CheckedProgram::new(
+            program.clone(),
+            Language::PlutusV3,
+            VAN_ROSSEM_PROTOCOL_VERSION,
+        )
+        .unwrap();
+
+        let arg1 = Data::integer(42.into());
+        let arg2 = Data::list(vec![Data::bytestring(vec![1, 2, 3])]);
+
+        let unchecked_applied = program.apply_data(arg1.clone()).apply_data(arg2.clone());
+        let checked_applied = checked.apply_data(arg1).apply_data(arg2);
+
+        let costs = Arc::new(CostModel::default_for_language_and_protocol(
+            &Language::PlutusV3,
+            VAN_ROSSEM_PROTOCOL_VERSION,
+        ));
+        let budget = ExBudget::default();
+
+        let mut m1 = Machine::new_with_protocol(
+            Language::PlutusV3,
+            VAN_ROSSEM_PROTOCOL_VERSION,
+            (*costs).clone(),
+            budget,
+            200,
+        );
+        let r1 = m1.run_program(unchecked_applied);
+
+        let mut m2 = Machine::new_with_shared_costs(
+            Language::PlutusV3,
+            VAN_ROSSEM_PROTOCOL_VERSION,
+            Arc::clone(&costs),
+            budget,
+            200,
+        );
+        let r2 = m2.run_checked_program(checked_applied.clone());
+
+        assert_eq!(r1, r2);
+        assert_eq!(m1.ex_budget, m2.ex_budget);
+        assert_eq!(
+            m1.traces
+                .into_iter()
+                .filter_map(Trace::unwrap_log)
+                .collect::<Vec<_>>(),
+            m2.traces
+                .into_iter()
+                .filter_map(Trace::unwrap_log)
+                .collect::<Vec<_>>()
+        );
+
+        let mut m3 = Machine::new_with_shared_costs(
+            Language::PlutusV3,
+            VAN_ROSSEM_PROTOCOL_VERSION,
+            costs,
+            budget,
+            200,
+        );
+        let v3 = m3.evaluate_checked_program(checked_applied).unwrap();
+        assert!(matches!(
+            v3,
+            super::Value::Con(ref c) if matches!(c.as_ref(), Constant::Unit)
+        ));
+        assert_eq!(m1.ex_budget, m3.ex_budget);
+    }
+
+    #[test]
+    fn checked_program_rejects_invalid_programs_and_rechecks_on_protocol_mismatch() {
+        // Open term is rejected.
+        let open = Program {
+            version: (1, 1, 0),
+            term: var(1),
+        };
+        assert!(matches!(
+            CheckedProgram::new(open, Language::PlutusV3, VAN_ROSSEM_PROTOCOL_VERSION),
+            Err(Error::OpenTermEvaluated(_))
+        ));
+
+        // Language unavailable before its introduction protocol version.
+        let unit = Program {
+            version: (1, 1, 0),
+            term: Term::unit(),
+        };
+        assert!(matches!(
+            CheckedProgram::new(unit, Language::PlutusV3, 8),
+            Err(Error::LanguageNotAvailable(Language::PlutusV3))
+        ));
+
+        // Constr with more than MAX_CONSTR_FIELDS fields is rejected.
+        let too_many_fields = Program {
+            version: (1, 1, 0),
+            term: Term::Constr {
+                tag: 0,
+                fields: vec![Term::unit(); MAX_CONSTR_FIELDS + 1],
+            },
+        };
+        assert!(matches!(
+            CheckedProgram::new(
+                too_many_fields,
+                Language::PlutusV3,
+                VAN_ROSSEM_PROTOCOL_VERSION
+            ),
+            Err(Error::ConstrTooManyFields(_))
+        ));
+
+        // Program with a PV11 builtin passes CheckedProgram::new at PV11,
+        // and is still rejected if run on a PV10 machine (fail-safe fallback).
+        let pv11_builtin = Program {
+            version: (1, 1, 0),
+            term: Term::Delay(Rc::new(Term::Builtin(DefaultFunction::DropList))),
+        };
+        let checked_pv11 = CheckedProgram::new(
+            pv11_builtin,
+            Language::PlutusV3,
+            VAN_ROSSEM_PROTOCOL_VERSION,
+        )
+        .unwrap();
+
+        let mut pv10_machine = Machine::new_with_protocol(
+            Language::PlutusV3,
+            10,
+            CostModel::default_for_language_and_protocol(&Language::PlutusV3, 10),
+            ExBudget::default(),
+            200,
+        );
+        assert!(matches!(
+            pv10_machine.run_checked_program(checked_pv11),
+            Err(Error::BuiltinNotAvailable(DefaultFunction::DropList))
+        ));
     }
 }
